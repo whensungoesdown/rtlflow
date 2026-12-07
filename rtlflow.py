@@ -299,7 +299,177 @@ def build_graph(yj, top, hide):
 
     hidden = [n['id'] for n in nodes if n['clock'] or (n['kind'] == 'input' and re.match(RESET_RE, n['id']))
               or any(re.search(h, n['id']) for h in hide)]
+
+    # calculate longest combinational path depth for each node
+    calc_path_depth(nodes)
+
     return nodes, hidden
+
+
+def calc_path_depth(nodes):
+    """Calculate the longest combinational path from inputs/registers to each node.
+    Sets n['depth'] for each node: 0 for inputs/regs, max(fanin.depth)+logic_cost for logic.
+    Also sets n['logic_levels'] to estimate actual gate depth based on expression complexity."""
+    nmap = {n['id']: n for n in nodes}
+
+    # Recursive expression analyzer to handle nested operations
+    def analyze_expr_depth(expr, max_recursion=10):
+        """Recursively analyze expression depth, handling nested operations."""
+        if max_recursion <= 0:
+            return 1  # Safety limit
+
+        if not isinstance(expr, dict):
+            return 0
+
+        op = expr.get('o', '')
+        width = expr.get('w', 1)
+        args = expr.get('a', [])
+
+        # Simple signal reference or constant = 0 levels (just a wire)
+        if op in ('s', 'k'):
+            return 0
+
+        # Comparators and arithmetic - check operand width
+        if op in ('eq', 'ne', 'lt', 'le', 'gt', 'ge'):
+            # Get the width of operands being compared
+            operand_width = 1
+            if args and isinstance(args[0], dict):
+                operand_width = args[0].get('w', 1)
+            # Wide comparator = log2(width) levels
+            return max(1, (operand_width - 1).bit_length())
+
+        if op in ('add', 'sub'):
+            return max(2, (width - 1).bit_length())
+
+        if op in ('mul'):
+            return max(4, width // 4)
+
+        # Logic operations
+        if op in ('logic_and', 'logic_or'):
+            # Recursively analyze operands and add 1 level for this operation
+            max_child_depth = 0
+            for arg in args:
+                if isinstance(arg, dict):
+                    child_depth = analyze_expr_depth(arg, max_recursion - 1)
+                    max_child_depth = max(max_child_depth, child_depth)
+            return max_child_depth + 1
+
+        if op in ('and', 'or', 'xor', 'xnor'):
+            # Wide logic = tree reduction
+            if len(args) > 2 or width > 8:
+                return 2
+            return 1
+
+        # Reduction operations
+        if op in ('reduce_and', 'reduce_or', 'reduce_xor', 'reduce_bool'):
+            return max(1, (width - 1).bit_length())
+
+        # Mux operations
+        if op == 'mux':
+            # Recursively analyze select and data inputs
+            max_child_depth = 0
+            for arg in args:
+                if isinstance(arg, dict):
+                    child_depth = analyze_expr_depth(arg, max_recursion - 1)
+                    max_child_depth = max(max_child_depth, child_depth)
+            return max_child_depth + 1
+
+        if op == 'pmux':
+            ncases = (len(args) - 1) // 2
+            return max(1, ncases.bit_length())
+
+        # Shifts
+        if op in ('shl', 'shr', 'sshl', 'sshr'):
+            return max(1, (width - 1).bit_length())
+
+        # Unary operations
+        if op in ('not', 'neg', 'logic_not'):
+            # Recursively analyze operand
+            if args and isinstance(args[0], dict):
+                return analyze_expr_depth(args[0], max_recursion - 1) + 1
+            return 1
+
+        # Concat - return max depth of any element
+        if op == '{}':
+            max_child_depth = 0
+            for arg in args:
+                if isinstance(arg, dict):
+                    child_depth = analyze_expr_depth(arg, max_recursion - 1)
+                    max_child_depth = max(max_child_depth, child_depth)
+            return max_child_depth
+
+        # Slice - pass through the depth of the sliced expression
+        if op == '[]':
+            if args and isinstance(args[0], dict):
+                return analyze_expr_depth(args[0], max_recursion - 1)
+            return 0
+
+        # Unknown/complex operation
+        if op == '...':
+            return 2
+
+        # Default: assume 1 level
+        return 1
+
+    # Estimate logic levels based on expression complexity
+    def estimate_logic_cost(node):
+        """Estimate actual logic levels this node adds (not just 1)."""
+        if node['kind'] in ('input', 'reg'):
+            return 0
+
+        # Check if node has expression data
+        expr = node.get('expr', {})
+        if not expr:
+            return 1
+
+        # Use recursive expression analyzer
+        return analyze_expr_depth(expr)
+
+    # memoization for depth calculation
+    depth_cache = {}
+    logic_cache = {}
+
+    def get_depth(node_id, visiting=None):
+        if visiting is None:
+            visiting = set()
+
+        if node_id in depth_cache:
+            return depth_cache[node_id]
+
+        # detect cycles
+        if node_id in visiting:
+            return 0
+
+        node = nmap.get(node_id)
+        if not node:
+            return 0
+
+        # inputs and registers have depth 0 (they're the start points)
+        if node['kind'] in ('input', 'reg'):
+            depth_cache[node_id] = 0
+            logic_cache[node_id] = 0
+            return 0
+
+        # for comb logic and outputs, depth = max(fanin depths) + logic cost
+        visiting.add(node_id)
+        max_depth = 0
+        for fanin_id in node['fanin']:
+            fanin_depth = get_depth(fanin_id, visiting)
+            max_depth = max(max_depth, fanin_depth)
+        visiting.remove(node_id)
+
+        # Add the logic cost of this node
+        logic_cost = estimate_logic_cost(node)
+        depth = max_depth + logic_cost
+
+        depth_cache[node_id] = depth
+        logic_cache[node_id] = logic_cost
+        return depth
+
+    # calculate depth for all nodes
+    for node in nodes:
+        node['depth'] = get_depth(node['id'])
+        node['logic_cost'] = logic_cache.get(node['id'], 0)
 
 
 EXPR_MAX = 400          # nodes per expression; a bigger one ends in '...'

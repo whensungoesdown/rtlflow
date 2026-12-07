@@ -68,6 +68,7 @@ table.cond td.val { white-space: nowrap; }
     <option value="chg">lit: changed</option></select>
   <select id="hid"></select>
   <button id="back" style="display:none;font-weight:bold"></button>
+  <button id="cpath" title="highlight the longest combinational path">Critical Path</button>
   <button id="auto" title="arrange all blocks again">Auto layout</button>
   <button id="save" title="download the layout, use it with --layout">Save layout</button>
   <button id="load" title="load a saved layout">Load layout</button>
@@ -472,7 +473,7 @@ function render() {
   ui.edges = G.edges.map(e => {
     const w = NODE[e.s].width > 1 ? 1.8 : 1;
     const r = { e };
-    r.base = el('polyline', { points: ptsAttr(e.pts, ox), stroke: WIRE, 'stroke-width': w, 'marker-end': 'url(#aw)' }, base);
+    r.base = el('polyline', { points: ptsAttr(e.pts, ox), stroke: WIRE, 'stroke-width': w, 'marker-end': 'url(#aw)', 'data-from': e.s, 'data-to': e.t }, base);
     r.bdots = e.dots.map(([x, y]) => el('circle', { cx: x + ox, cy: y, r: 2.5, fill: WIRE }, base));
     const lay = e.back ? back : flow;
     r.w = NODE[e.s].width > 1 ? 2.5 : 4;
@@ -489,7 +490,7 @@ function render() {
     const u = { n, g };
     u.clk = el('rect', { x: x0 - 4, y: b.y0 - 4, width: b.w + 8, height: b.h + 8, fill: 'none', stroke: CLKC,
                          'stroke-width': 3, display: 'none' }, g);
-    u.box = el('rect', { x: x0, y: b.y0, width: b.w, height: b.h, 'stroke-width': 1.5 }, g);
+    u.box = el('rect', { x: x0, y: b.y0, width: b.w, height: b.h, 'stroke-width': 1.5, 'data-id': n.id }, g);
     u.selr = el('rect', { x: x0 - 2, y: b.y0 - 2, width: b.w + 4, height: b.h + 4, fill: 'none', stroke: '#333',
                           'stroke-width': 1.5, 'stroke-dasharray': '4 3', display: 'none' }, g);
     const T = (x, y, s, f, at = {}) => {
@@ -1096,6 +1097,112 @@ document.getElementById('hid').onchange = e => {
   if (id === '*') { hidden = new Set(D.nodes.filter(n => n.clock || DEF_HIDDEN.has(n.id)).map(n => n.id)); VIEWS.length = 0; FOCUSED = null; rearrange(); backBtn(); }
   else if (id) { hidden.delete(id); sel = id; relayout(); }
 };
+function showCriticalPath() {
+  // find the maximum depth
+  let maxDepth = 0;
+  for (const n of D.nodes) {
+    if (n.depth !== undefined && n.depth > maxDepth) maxDepth = n.depth;
+  }
+
+  // find all nodes at max depth (could be multiple endpoints)
+  const endpoints = D.nodes.filter(n => n.depth === maxDepth);
+  if (endpoints.length === 0) {
+    alert('No critical path found (all nodes are inputs/registers)');
+    return;
+  }
+
+  // trace back from the deepest endpoint to find the critical path
+  const criticalNodes = [];  // ordered list from start to end
+  const criticalEdges = new Set(); // store as "from->to"
+
+  function traceback(nodeId) {
+    const node = NODE[nodeId];
+    if (!node) return;
+
+    // find the fanin with maximum depth
+    let maxFaninDepth = -1;
+    let maxFaninId = null;
+    for (const faninId of node.fanin) {
+      const faninNode = NODE[faninId];
+      if (faninNode && faninNode.depth !== undefined && faninNode.depth > maxFaninDepth) {
+        maxFaninDepth = faninNode.depth;
+        maxFaninId = faninId;
+      }
+    }
+
+    if (maxFaninId) {
+      criticalEdges.add(maxFaninId + '->' + nodeId);
+      traceback(maxFaninId);
+    }
+
+    criticalNodes.push(nodeId);
+  }
+
+  // trace from the first endpoint (builds list in reverse order)
+  traceback(endpoints[0].id);
+  criticalNodes.reverse();  // now ordered from start to end
+
+  // highlight critical path nodes
+  for (const id of criticalNodes) {
+    const rect = document.querySelector(`rect[data-id="${id}"]`);
+    if (rect) {
+      rect.style.stroke = '#ff0000';
+      rect.style.strokeWidth = '4';
+    }
+  }
+
+  // highlight critical edges
+  for (const edge of criticalEdges) {
+    const [from, to] = edge.split('->');
+    const path = document.querySelector(`path[data-from="${from}"][data-to="${to}"]`);
+    if (path) {
+      path.style.stroke = '#ff0000';
+      path.style.strokeWidth = '3';
+    }
+  }
+
+  // Calculate total estimated logic levels
+  let totalLogicLevels = 0;
+  const pathDetails = [];
+  for (const id of criticalNodes) {
+    const node = NODE[id];
+    const cost = node.logic_cost || 0;
+    totalLogicLevels += cost;
+    if (cost > 0 || node.kind === 'input' || node.kind === 'reg') {
+      pathDetails.push({ id, kind: node.kind, cost, depth: node.depth });
+    }
+  }
+
+  // show info in side panel
+  const info = document.getElementById('notes');
+  info.innerHTML = `<h3>Critical Path Analysis</h3>`;
+  info.innerHTML += `<p><b>Path depth:</b> ${maxDepth} (estimated logic levels)</p>`;
+  info.innerHTML += `<p><b>Through:</b> ${criticalNodes.length} named signals</p>`;
+  info.innerHTML += `<p><b>Endpoint:</b> ${endpoints[0].id} (${endpoints[0].kind})</p>`;
+
+  // Show path with logic costs
+  info.innerHTML += `<h4>Path breakdown:</h4>`;
+  info.innerHTML += `<div style="font-family:monospace;font-size:11px;max-height:300px;overflow-y:auto;">`;
+  for (let i = 0; i < criticalNodes.length; i++) {
+    const node = NODE[criticalNodes[i]];
+    const cost = node.logic_cost || 0;
+    const arrow = i < criticalNodes.length - 1 ? ' ↓' : '';
+    const costStr = cost > 0 ? ` (+${cost} levels)` : '';
+    const kindStr = node.kind === 'input' ? ' [IN]' : node.kind === 'reg' ? ' [REG]' : node.kind === 'output' ? ' [OUT]' : '';
+    info.innerHTML += `${node.depth}: ${criticalNodes[i]}${kindStr}${costStr}${arrow}<br>`;
+  }
+  info.innerHTML += `</div>`;
+  info.innerHTML += `<p style="margin-top:10px"><i>Click anywhere to clear highlight</i></p>`;
+
+  // add click to clear
+  const clearHighlight = () => {
+    document.querySelectorAll('rect[data-id]').forEach(r => { r.style.stroke = ''; r.style.strokeWidth = ''; });
+    document.querySelectorAll('path[data-from]').forEach(p => { p.style.stroke = ''; p.style.strokeWidth = ''; });
+    info.innerHTML = '';
+    document.removeEventListener('click', clearHighlight);
+  };
+  setTimeout(() => document.addEventListener('click', clearHighlight, { once: true }), 100);
+}
 function rearrange() { buildGraph(); autoLayout(); route(); render(); update(false); hidSel(); store(); fit(); }
 let FOCUS_N = 2;
 function focus(id, k) {
@@ -1137,6 +1244,7 @@ function backBtn() {
 }
 document.getElementById('back').onclick = back;
 document.getElementById('auto').onclick = rearrange;
+document.getElementById('cpath').onclick = showCriticalPath;
 document.getElementById('save').onclick = () => {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([JSON.stringify(layoutJSON(), null, 1)], { type: 'application/json' }));
